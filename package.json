@@ -5,7 +5,14 @@
   "type": "module",
   "private": true,
   "main": "index.js",
-  "engines": { "node": ">=20" },
-  "scripts": { "start": "node index.js", "test": "node --test test/commercial.test.mjs" },
-  "dependencies": { "telegraf": "^4.16.3" }
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node index.js",
+    "test": "node --test test/commercial.test.mjs"
+  },
+  "dependencies": {
+    "telegraf": "^4.16.3"
+  }
 }
