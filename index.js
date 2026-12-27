@@ -86,6 +86,15 @@ export function calcFee(totalCents, cfg = {}) {
   return Math.min(totalCents, Math.max(minC, Math.round(fee)));
 }
 
+// A fee payment may claim a paid case only while the same defender still owns
+// an unexpired reservation. A late payment must be flagged for manual refund.
+export function isFeeReservationValid(ticket, userId, timestamp = Date.now()) {
+  return !!ticket && ["new", "work", "info"].includes(ticket.status)
+    && !ticket.assigneeId
+    && String(ticket.reservedBy) === String(userId)
+    && Number(ticket.reservedUntil) > timestamp;
+}
+
 export function readConfig(env = process.env) {
   return {
     token: env.BOT_TOKEN ?? "",
@@ -97,8 +106,9 @@ export function readConfig(env = process.env) {
     aiProviders: readAiProviders(env),
     vtKey: env.VIRUSTOTAL_API_KEY ?? "",
     dataDir: env.DATA_DIR ?? "./data",
-    supabaseUrl: (env.SUPABASE_URL ?? "").trim(),
-    supabaseKey: (env.SUPABASE_KEY ?? "").trim(),
+    supabaseUrl: (env.SUPABASE_URL ?? "").trim().replace(/\/$/, ""),
+    // Prefer the current Supabase secret/service-role key name; keep SUPABASE_KEY for compatibility.
+    supabaseKey: (env.SUPABASE_SERVICE_ROLE_KEY ?? env.SUPABASE_KEY ?? "").trim(),
     cpToken: (env.CRYPTO_PAY_TOKEN ?? "").trim(),
     cpBase: String(env.CRYPTO_PAY_TESTNET ?? "") === "1" ? "https://testnet-pay.crypt.bot/api" : "https://pay.crypt.bot/api",
     cpAssets: (env.CRYPTO_PAY_ASSETS ?? "USDT,TON,USDC").replace(/\s+/g, ""),
@@ -536,8 +546,14 @@ export async function createSupabaseDb({ url, key, fetchImpl = fetch, table = "b
       writing = null;
     } while (dirty);
   };
-  const flush = () => { if (timer) { clearTimeout(timer); timer = null; } return pending ? write() : Promise.resolve(); };
-  const save = () => { pending = true; if (!timer) { timer = setTimeout(flush, 1000); timer.unref?.(); } };
+  const flush = async () => {
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (writing) await writing;
+    if (pending || dirty) await write();
+    // A save can arrive while the final request is in flight.
+    if (pending || dirty) await flush();
+  };
+  const save = () => { pending = true; if (!timer) { timer = setTimeout(() => { flush().catch((e) => console.error("Supabase flush:", e.message)); }, 1000); timer.unref?.(); } };
   return { data: db, save, flush };
 }
 
@@ -1105,27 +1121,40 @@ export function buildBot(bot, deps) {
     return botUser;
   };
 
+  const paymentCreationLocks = new Map();
   async function createPayment(t, kind, cents, userId, ttl) {
-    const ex = db.payments.find((p) => p.ticketNum === t.num && p.kind === kind && p.userId === userId && p.status === "active");
-    if (ex) return ex;
-    const label = kind === "urgent" ? "Срочный запрос" : "Комиссия за заказ";
-    const params = {
-      currency_type: "fiat", fiat: "USD", accepted_assets: cfg.cpAssets, amount: usd(cents),
-      description: `${label} ${ticketCode(t.num)}`, payload: `${t.num}:${kind}:${userId}`, expires_in: ttl,
-      allow_comments: false, allow_anonymous: false,
-    };
-    const bu = await getBotUser();
-    if (bu) { params.paid_btn_name = "openBot"; params.paid_btn_url = `https://t.me/${bu}`; }
-    const inv = await cryptoPay(cfg, "createInvoice", params, fetchImpl);
-    const url = inv?.bot_invoice_url ?? inv?.pay_url;
-    if (!inv?.invoice_id || !url) throw new Error("CryptoPay: пустой счёт");
-    const p = {
-      id: ++db.counters.pay, invoiceId: Number(inv.invoice_id), ticketNum: t.num, userId, kind, cents,
-      status: "active", url, createdAt: now(), expiresAt: now() + ttl * 1000,
-    };
-    db.payments.push(p);
-    store.save();
-    return p;
+    const key = `${t.num}:${kind}:${userId}`;
+    const findActive = () => db.payments.find((p) => p.ticketNum === t.num && p.kind === kind && String(p.userId) === String(userId)
+      && p.status === "active" && !p.reservationReleased && p.expiresAt > now());
+    const existing = findActive();
+    if (existing) return existing;
+    // Prevent rapid duplicate button presses from creating multiple live Crypto Pay invoices.
+    if (paymentCreationLocks.has(key)) return paymentCreationLocks.get(key);
+    const task = (async () => {
+      const again = findActive();
+      if (again) return again;
+      const label = kind === "urgent" ? "Срочный запрос" : "Комиссия за заказ";
+      const params = {
+        currency_type: "fiat", fiat: "USD", accepted_assets: cfg.cpAssets, amount: usd(cents),
+        description: `${label} ${ticketCode(t.num)}`, payload: `${t.num}:${kind}:${userId}`, expires_in: ttl,
+        allow_comments: false, allow_anonymous: false,
+      };
+      const bu = await getBotUser();
+      if (bu) { params.paid_btn_name = "openBot"; params.paid_btn_url = `https://t.me/${bu}`; }
+      const inv = await cryptoPay(cfg, "createInvoice", params, fetchImpl);
+      const url = inv?.bot_invoice_url ?? inv?.pay_url;
+      if (!inv?.invoice_id || !url) throw new Error("CryptoPay: пустой счёт");
+      const p = {
+        id: ++db.counters.pay, invoiceId: Number(inv.invoice_id), ticketNum: t.num, userId, kind, cents,
+        status: "active", url, createdAt: now(), expiresAt: now() + ttl * 1000,
+      };
+      db.payments.push(p);
+      store.save();
+      return p;
+    })();
+    paymentCreationLocks.set(key, task);
+    try { return await task; }
+    finally { if (paymentCreationLocks.get(key) === task) paymentCreationLocks.delete(key); }
   }
 
   const refreshAdminMsg = async (t) => {
@@ -1184,6 +1213,9 @@ export function buildBot(bot, deps) {
     if (t.assigneeId && t.assigneeId !== uid) return "taken";
     if (t.assigneeId === uid) return "mine";
     if (reservedNow(t) && t.reservedBy !== uid) return "busy";
+    if (t.reservedBy && (t.reservedUntil ?? 0) <= now()) {
+      for (const p of db.payments) if (p.ticketNum === t.num && p.kind === "fee" && p.status === "active" && String(p.userId) === String(t.reservedBy)) p.reservationReleased = true;
+    }
     t.reservedBy = uid; t.reservedUntil = now() + reserveMs(); t.reservedLabel = label;
     logTicket(t, `⏳ Забронировал ${label}`);
     store.save();
@@ -1192,7 +1224,9 @@ export function buildBot(bot, deps) {
   function releaseReservation(t, why) {
     const who = t.reservedBy;
     t.reservedBy = null; t.reservedUntil = null; t.reservedLabel = null;
-    for (const p of db.payments) if (p.ticketNum === t.num && p.kind === "fee" && p.status === "active" && p.userId === who) p.status = "cancelled";
+    // Keep polling the invoice: if it is paid after the reservation expires/releases,
+    // onFeePaid will detect the lost reservation and raise a refund alert.
+    for (const p of db.payments) if (p.ticketNum === t.num && p.kind === "fee" && p.status === "active" && String(p.userId) === String(who)) p.reservationReleased = true;
     logTicket(t, why); store.save();
     return who;
   }
@@ -1207,7 +1241,7 @@ export function buildBot(bot, deps) {
   // Защитник получил заказ (комиссия оплачена через Crypto Pay или отмечена администратором вручную).
   async function onFeePaid(t, p) {
     const uid = p.userId;
-    const lost = !isOpen(t) || (t.assigneeId && t.assigneeId !== uid) || (reservedNow(t) && t.reservedBy !== uid);
+    const lost = !isFeeReservationValid(t, uid, now()) || activeCount(uid) >= (cfg.maxActive ?? 3);
     if (lost) {
       p.needsRefund = true; store.save();
       notify(uid, `⚠️ Комиссия по заказу ${ticketCode(t.num)} получена, но заказ уже занят или закрыт. Напишите администратору, комиссию вернут.`, [BACK]);
@@ -1265,7 +1299,14 @@ export function buildBot(bot, deps) {
 
   // --- опрос счетов (без вебхуков) и фоновые задачи ---
   async function onPaid(p, inv) {
-    p.status = "paid"; p.paidAt = now(); p.paidAsset = inv.paid_asset ?? null; p.paidAmount = inv.paid_amount ?? null; store.save();
+    p.status = "paid"; p.paidAt = now(); p.paidAsset = inv.paid_asset ?? null; p.paidAmount = inv.paid_amount ?? null;
+    const invoiceAmount = Number(inv.amount);
+    if (Number.isFinite(invoiceAmount) && Math.round(invoiceAmount * 100) !== p.cents) {
+      p.needsReview = true; store.save();
+      await toAdminSafe(`⚠️ <b>Проверка платежа</b>\nСчёт ${p.invoiceId} по ${ticketCode(p.ticketNum)} оплачен на сумму, не совпадающую с ожидаемой. Ожидалось $${usd(p.cents)}, Crypto Pay вернул $${inv.amount}. Автоматически заказ не активирован.`);
+      return;
+    }
+    store.save();
     const t = ticketOf(p.ticketNum);
     if (!t) return;
     if (p.kind === "urgent") await markUrgent(t);
@@ -1985,13 +2026,17 @@ async function main() {
   if (!cfg.token) { console.error("❌ Нет BOT_TOKEN."); process.exit(1); }
   const { Telegraf } = await import("telegraf");
   const bot = new Telegraf(cfg.token, { handlerTimeout: 90_000 });
+  if (!cfg.supabaseUrl || !cfg.supabaseKey) {
+    console.error("❌ Не настроен Supabase. Укажите SUPABASE_URL и SUPABASE_SERVICE_ROLE_KEY (или SUPABASE_KEY) в переменных окружения.");
+    process.exit(1);
+  }
   let store;
-  if (cfg.supabaseUrl && cfg.supabaseKey) {
+  try {
     store = await createSupabaseDb({ url: cfg.supabaseUrl, key: cfg.supabaseKey });
-    console.log("💾 Данные хранятся в Supabase");
-  } else {
-    store = createDb(cfg.dataDir);
-    console.log("💾 Данные хранятся в локальном файле json");
+    console.log("💾 Данные загружены из Supabase");
+  } catch (e) {
+    console.error("❌ Не удалось подключиться к Supabase. Бот остановлен, чтобы не работать без сохранения данных:", e.message);
+    process.exit(1);
   }
   const app = buildBot(bot, { cfg, store });
   if (cfg.cpToken) {
