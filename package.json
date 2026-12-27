@@ -1,11 +1,11 @@
 {
   "name": "bakelite-defence-bot",
-  "version": "5.0.0",
-  "description": "Telegram-бот Bakelite Defence: помощь пострадавшим от киберпреступности и набор защитников",
+  "version": "5.2.0",
+  "description": "Telegram-бот Bakelite Defence: помощь пострадавшим от киберпреступности, набор защитников и платные заказы с комиссией",
   "type": "module",
   "private": true,
   "main": "index.js",
   "engines": { "node": ">=20" },
-  "scripts": { "start": "node index.js", "test": "node --test test/bot.test.mjs" },
+  "scripts": { "start": "node index.js", "test": "node --test test/commercial.test.mjs" },
   "dependencies": { "telegraf": "^4.16.3" }
 }
