@@ -95,6 +95,13 @@ export function isFeeReservationValid(ticket, userId, timestamp = Date.now()) {
     && Number(ticket.reservedUntil) > timestamp;
 }
 
+// Среднее по всем действительным оценкам; поддерживает старые числовые записи и новые отзывы.
+export function summarizeRatings(entries = []) {
+  const values = entries.map((entry) => Number(typeof entry === "object" && entry ? entry.stars : entry))
+    .filter((value) => Number.isInteger(value) && value >= 1 && value <= 5);
+  return values.length ? { avg: values.reduce((sum, value) => sum + value, 0) / values.length, n: values.length } : null;
+}
+
 export function readConfig(env = process.env) {
   return {
     token: env.BOT_TOKEN ?? "",
@@ -1109,9 +1116,11 @@ export function buildBot(bot, deps) {
   const reservedNow = (t) => !!t.reservedBy && (t.reservedUntil ?? 0) > now();
   const labelOf = (userId) => { const u = db.users[userId]; return u?.username ? "@" + u.username : String(userId); };
   const activeCount = (uid) => db.tickets.filter((t) => t.assigneeId === uid && ["work", "info"].includes(t.status)).length;
-  const ratingOf = (uid) => {
-    const r = db.users[uid]?.ratings ?? [];
-    return r.length ? { avg: r.reduce((a, b) => a + b, 0) / r.length, n: r.length } : null;
+  // Старые числовые оценки сохраняем в расчёте, новые отзывы храним вместе со звёздами и текстом.
+  const ratingOf = (uid) => summarizeRatings(db.users[uid]?.ratings ?? []);
+  const ratingLabel = (uid) => {
+    const r = ratingOf(uid);
+    return r ? `⭐ ${r.avg.toFixed(1)}/5 · отзывов: ${r.n}` : "⭐ Пока нет отзывов";
   };
 
   let botUser = null;
@@ -1255,8 +1264,7 @@ export function buildBot(bot, deps) {
     store.save();
     await notify(uid, `✅ Комиссия получена. Заказ <b>${ticketCode(t.num)}</b> ваш.\n\n${ticketText(t, "assignee")}\n\nОбщайтесь с клиентом через кнопку ниже: контакты клиента скрыты, переписка идёт внутри бота. Не уводите клиента в другие мессенджеры. Оплату запросите после результата.`, defenderRows(t));
     if (t.userId) {
-      const r = ratingOf(uid);
-      await notify(t.userId, `🛡 За ваш кейс <b>${ticketCode(t.num)}</b> взялся защитник${r ? ` (рейтинг ${r.avg.toFixed(1)}, оценок: ${r.n})` : ""}.\n\nОбщайтесь с ним здесь, в боте: кнопка «✍️ Написать защитнику» в «📊 Статус заявки».${t.budgetCents ? `\n\n💰 Сумма, которую вы предложили: $${usd(t.budgetCents)}. Рассчитывайтесь с защитником напрямую и только после результата. Кто-то пишет вам вне бота и просит деньги? Это мошенник.` : ""}`, [[btn("📊 Статус", "cmd_status")]]);
+      await notify(t.userId, `🛡 За ваш кейс <b>${ticketCode(t.num)}</b> взялся защитник.\n${ratingLabel(uid)}\n\nОбщайтесь с ним здесь, в боте: кнопка «✍️ Написать защитнику» в «📊 Статус заявки».${t.budgetCents ? `\n\n💰 Сумма, которую вы предложили: $${usd(t.budgetCents)}. Рассчитывайтесь с защитником напрямую и только после результата. Кто-то пишет вам вне бота и просит деньги? Это мошенник.` : ""}`, [[btn("📊 Статус", "cmd_status")]]);
     }
     for (const e of t.evidence ?? []) await tg.copyMessage(uid, e.chat, e.msg).catch(() => {});
     await refreshBroadcast(t);
@@ -1570,6 +1578,8 @@ export function buildBot(bot, deps) {
         t.status = "work"; t.assignee = who; t.assigneeId = uid; t.firstResponseAt ??= now();
         logTicket(t, `Взял ${who}${t.budgetCents ? " (администратор, без комиссии)" : ""}`);
         notifyClient = true;
+        if (t.userId) notify(t.userId, `🛡 За ваш кейс <b>${ticketCode(t.num)}</b> взялся защитник.\n${ratingLabel(uid)}`, [[btn("📊 Статус", "cmd_status")]]);
+        notifyClient = false;
         refreshBroadcast(t).catch(() => {});
       }
     }
@@ -1582,6 +1592,8 @@ export function buildBot(bot, deps) {
           await notify(t.userId, `✅ Защитник сообщил, что кейс <b>${ticketCode(t.num)}</b> решён.\n\nВы рассчитались с ним (сумма $${usd(t.budgetCents)}) и результат вас устраивает?\nПлатите только после результата. Если вы не ответите ${cfg.autoConfirmH ?? 72} ч, кейс закроется автоматически.`,
             [[btn("✅ Да, всё в порядке", `cf_ok_${t.num}`)], [btn("⚠️ Есть проблема", `cf_bad_${t.num}`)]]);
           toast = "Решено. Клиент подтвердит расчёт";
+        } else if (t.userId && t.assigneeId) {
+          await notify(t.userId, `✅ Защитник сообщил, что кейс <b>${ticketCode(t.num)}</b> решён. Оцените, пожалуйста, его работу:`, [[1, 2, 3, 4, 5].map((k) => btn(`${k}⭐`, `rate_${t.num}_${k}`))]);
         } else notifyClient = true;
       }
     }
@@ -1650,14 +1662,22 @@ export function buildBot(bot, deps) {
   });
   bot.action(/^rate_(\d+)_([1-5])$/, async (ctx) => {
     const t = ticketOf(ctx.match[1]);
-    if (!t || t.userId !== ctx.from.id || t.settled !== "confirmed" || t.rating || !t.assigneeId) return;
+    if (!t || t.userId !== ctx.from.id || t.status !== "solved" || t.rating || !t.assigneeId || (t.budgetCents && t.settled !== "confirmed")) return;
     const k = Number(ctx.match[2]);
-    t.rating = k;
+    t.rating = { stars: k, review: "", clientId: ctx.from.id, createdAt: now() };
     const d = db.users[t.assigneeId];
-    if (d) { (d.ratings ??= []).push(k); }
-    store.save();
-    notify(t.assigneeId, `⭐ Клиент поставил вам ${k} из 5 по заказу ${ticketCode(t.num)}.`);
-    return edit(ctx, "Спасибо за оценку!", [BACK]);
+    if (d) (d.ratings ??= []).push({ stars: k, review: "", ticketNum: t.num, clientId: ctx.from.id, createdAt: now() });
+    const client = ctx.state.u;
+    client.state = "review_text"; client.data = { reviewTicketNum: t.num }; store.save();
+    notify(t.assigneeId, `⭐ Клиент оценил заказ ${ticketCode(t.num)} на ${k}/5. Средний рейтинг: ${ratingLabel(t.assigneeId)}.`);
+    return edit(ctx, `Спасибо за оценку ${"⭐".repeat(k)}!\n\nМожете добавить короткий текстовый отзыв (до 1000 символов). Он поможет другим клиентам выбрать защитника.`, [[btn("Пропустить", `rate_skip_${t.num}`)]]);
+  });
+
+  bot.action(/^rate_skip_(\d+)$/, async (ctx) => {
+    const t = ticketOf(ctx.match[1]);
+    if (!t || t.userId !== ctx.from.id || !t.rating || t.rating.clientId !== ctx.from.id) return;
+    ctx.state.u.state = "idle"; ctx.state.u.data = {}; store.save();
+    return edit(ctx, "Спасибо! Ваша оценка сохранена.", [BACK]);
   });
 
   async function statusHome(ctx, viaButton) {
@@ -1676,7 +1696,7 @@ export function buildBot(bot, deps) {
     const t = ticketOf(ctx.match[1]);
     if (!t || t.userId !== ctx.state.u.id) return;
     const r = t.assigneeId ? ratingOf(t.assigneeId) : null;
-    const owner = t.assigneeId ? `\n🛡 Ведёт защитник${r ? ` (рейтинг ${r.avg.toFixed(1)}, оценок: ${r.n})` : ""}` : "";
+    const owner = t.assigneeId ? `\n🛡 Ведёт защитник\n${ratingLabel(t.assigneeId)}` : "";
     const text = `<b>Заявка ${ticketCode(t.num)}</b>\nСтатус: ${STATUS[t.status]}${t.urgent ? "\n⚡ Срочный запрос оплачен" : ""}${owner}\nОбновлена: ${fmtDate(t.updatedAt)} (${ago(t.updatedAt, now())})\n\nОписание: ${esc(t.desc)}${payLine(t, "client")}${t.budgetCents && !t.settled ? "\nРасчёт с защитником напрямую, после результата." : ""}`;
     const rows = [];
     const act = db.payments.find((p) => p.ticketNum === t.num && p.status === "active" && p.kind === "urgent");
@@ -1912,6 +1932,20 @@ export function buildBot(bot, deps) {
       if (["idle", "ai_chat"].includes(u.state)) return;
     }
     switch (u.state) {
+      case "review_text": {
+        const t = ticketOf(u.data.reviewTicketNum);
+        const review = text.slice(0, 1000);
+        if (t && t.userId === u.id && t.rating && t.rating.clientId === u.id && t.assigneeId) {
+          t.rating.review = review;
+          const d = db.users[t.assigneeId];
+          const entry = d?.ratings?.find((r) => typeof r === "object" && r.ticketNum === t.num && String(r.clientId) === String(u.id));
+          if (entry) entry.review = review;
+          store.save();
+          notify(t.assigneeId, `💬 Новый отзыв по заказу ${ticketCode(t.num)} (${t.rating.stars}/5):\n\n${esc(review)}`);
+        }
+        reset(u);
+        return say(ctx, "Спасибо! Ваш отзыв сохранён.", [BACK]);
+      }
       case "join_name":
         u.data.resume.name = text.slice(0, 60); u.state = "join_age"; store.save();
         return say(ctx, "Сколько вам лет?", [BACK]);
